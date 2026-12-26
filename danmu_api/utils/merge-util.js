@@ -5,6 +5,8 @@ import { addAnime } from './cache-util.js';
 import { simplized } from '../utils/zh-util.js';
 import { stripNonTitleChars, convertChineseNumber, getDubVersionLabel, LANG_CN_MANDARIN, LANG_CN_CANTONESE, LANG_CN_TAIWANESE, LANG_CN_HONGKONG, LANG_CN_SUBTITLE, LANG_JP_SOURCE } from '../utils/common-util.js';
 import { platformKey, sourceKey } from './platform-util.js';
+import { alignSourcesLite } from './dan-any-process.js';
+import { applyOffset } from './offset-util.js';
 
 // ==============================================================================
 //  源合并处理工具 (merge-util.js)
@@ -402,10 +404,18 @@ function normalizeTitleForEngine(title) {
     return normTitle;
 }
 
-// 同一标题在集数对齐与候选比对中会被反复清洗，按原文缓存结果
+// 同一标题在集数对齐与候选比对中会被反复清洗，按原文缓存结果；
+// 请求携带的标题集合不设上界，超限清空避免缓存随长期运行无限增长
 const cleanTextCache = new Map();
+const CLEAN_TEXT_CACHE_MAX = 2000;
 // 相似度比对中同一集标题会随偏移枚举被反复比较，按原文缓存清洗结果
 const similarityTitleCache = new Map();
+const SIMILARITY_TITLE_CACHE_MAX = 2000;
+
+function putBoundedCache(cache, maxSize, key, value) {
+    if (cache.size >= maxSize) cache.clear();
+    cache.set(key, value);
+}
 
 /**
  * 通用文本清洗
@@ -442,7 +452,7 @@ export function cleanText(text) {
     clean = clean.replace(RegexStore.Clean.PUNCTUATION, ' ');
     clean = clean.replace(/{{DOT}}/g, '.');
     const result = clean.replace(RegexStore.Clean.WHITESPACE, ' ').toLowerCase().trim();
-    cleanTextCache.set(text, result);
+    putBoundedCache(cleanTextCache, CLEAN_TEXT_CACHE_MAX, text, result);
     return result;
 }
 
@@ -480,7 +490,7 @@ function cleanTitleForSimilarity(text) {
     clean = clean.replace(RegexStore.Clean.LONE_VER_CHAR,       '');
     clean = clean.replace(RegexStore.Clean.NON_ALPHANUM_CN,     '');
     const result = clean.toLowerCase();
-    similarityTitleCache.set(text, result);
+    putBoundedCache(similarityTitleCache, SIMILARITY_TITLE_CACHE_MAX, text, result);
     return result;
 }
 
@@ -3696,51 +3706,6 @@ export async function applyMergeLogic(curAnimes, detailStore = null) {
 // ==============================================================================
 
 /**
- * 获取弹幕时间戳（秒）
- * 兼容三种格式：
- *   dandan  : p 字符串（"12.5,1,16777215,弹幕文本"）
- *   bilibili: t 字段（数值，单位秒）
- *   legacy  : progress 字段（毫秒）
- * @param {Object} danmu - 弹幕对象
- * @returns {number} 时间戳（秒），解析失败返回 0
- */
-function getDanmuTime(danmu) {
-    if (danmu.p && typeof danmu.p === 'string') {
-        const pTime = parseFloat(danmu.p.split(',')[0]);
-        if (!isNaN(pTime)) return pTime;
-    }
-    if (danmu.t !== undefined && danmu.t !== null) return Number(danmu.t);
-    if (typeof danmu.progress === 'number') return danmu.progress / 1000;
-    return 0;
-}
-
-/**
- * 获取弹幕文本内容
- * 兼容 dandan (m 字段) / bilibili (text 字段) / 其他 (content 字段) 格式
- * @param {Object} danmu - 弹幕对象
- * @returns {string} 文本内容，解析失败返回空字符串
- */
-function getDanmuText(danmu) {
-    if (danmu) {
-        if (typeof danmu.m       === 'string') return danmu.m;
-        if (typeof danmu.text    === 'string') return danmu.text;
-        if (typeof danmu.content === 'string') return danmu.content;
-    }
-    return '';
-}
-
-/**
- * 弹幕文本标准化
- * 移除所有标点、括号、空白字符并转小写，用于跨源弹幕匹配
- * @param {string} text - 原始文本
- * @returns {string} 标准化后的文本
- */
-function normalizeText(text) {
-    if (!text || typeof text !== 'string') return '';
-    return text.replace(/[\s.,!?"'(){}\[\]<>;:，。！？、""''（）【】《》；：~～]/g, '').toLowerCase();
-}
-
-/**
  * 弹幕列表合并工具
  * 合并两个弹幕列表并按时间戳升序排列，兼容所有已知弹幕格式
  * @param {Array} listA - 弹幕列表 A
@@ -3775,84 +3740,25 @@ export function mergeDanmakuList(listA, listB) {
  * @param {Array<string>}        realIds        - 对应的 ID 数组（仅用于日志）
  * @param {number}               [minMatchRatio=0.8]    - 最小匹配率阈值
  * @param {number}               [offsetThreshold=1]    - 最小触发偏移阈值（秒）
- * @returns {Array<Array<Object>>} 对齐后的各源弹幕数组（原地修改并返回）
+ * @returns {Array<Array<Object>>} 对齐后的各源弹幕数组（发生对齐的源替换为新数组，弹幕对象不原地改动）
  */
 export function alignSourceTimelines(results, sourceNames, realIds, minMatchRatio = 0.8, offsetThreshold = 1) {
-    const dandanIndex = sourceNames.indexOf('dandan');
-    if (dandanIndex === -1 || !results[dandanIndex]?.length) {
-        log("info", "[merge][aligntimeline] 无 dandan 源或无数据，跳过时间轴对齐");
-        return results;
-    }
-
-    const dandanList       = results[dandanIndex];
-    const dandanTotalCount = dandanList.length;
-    // 构建 dandan 弹幕文本→最早时间 的 Map（同文本取最早时间戳）
-    const dandanTextMap    = new Map();
-    dandanList.forEach(dd => {
-        const text = normalizeText(getDanmuText(dd));
-        const time = getDanmuTime(dd);
-        if (text && (!dandanTextMap.has(text) || time < dandanTextMap.get(text))) {
-            dandanTextMap.set(text, time);
-        }
-    });
-
-    results.forEach((list, idx) => {
-        const sourceName = sourceNames[idx];
-        if (sourceName === 'dandan' || !list?.length) return;
-
-        const offsetCounts = new Map();
-        const parsedCache  = [];
-        let matchCount     = 0;
-
-        // 遍历当前源，统计每个偏移量的投票数
-        list.forEach(danmu => {
-            const text = normalizeText(getDanmuText(danmu));
-            const time = getDanmuTime(danmu);
-            parsedCache.push({ danmu, time });
-            if (text && dandanTextMap.has(text)) {
-                matchCount++;
-                const offset = Math.round(time - dandanTextMap.get(text));
-                offsetCounts.set(offset, (offsetCounts.get(offset) || 0) + 1);
-            }
-        });
-
-        // 找出得票最多的偏移量
-        let bestOffset = 0, maxCount = 0;
-        offsetCounts.forEach((count, offset) => {
-            if (count > maxCount) { maxCount = count; bestOffset = offset; }
-        });
-
-        const minCount         = Math.min(dandanTotalCount, list.length);
-        const effectiveRatio   = maxCount / minCount;
-        const consensusRatio   = matchCount > 0 ? maxCount / matchCount : 0;
-
-        // 匹配率或集中度过低，跳过此次对齐
-        if ((matchCount / minCount) < minMatchRatio || effectiveRatio < 0.05 || consensusRatio < 0.15) {
-            log("info", `[merge][aligntimeline] ${sourceName}:${realIds[idx]} 匹配率或集中度过低 (有效:${(effectiveRatio * 100).toFixed(1)}%, 集中度:${(consensusRatio * 100).toFixed(1)}%)，跳过对齐`);
-            return;
-        }
-        // 偏移量低于触发阈值，无需对齐
-        if (Math.abs(bestOffset) < offsetThreshold) {
-            log("info", `[merge][aligntimeline] ${sourceName}:${realIds[idx]} 最佳偏移 ${bestOffset}s 低于阈值，无需对齐`);
-            return;
-        }
-
-        log("info", `[merge][aligntimeline] ${sourceName}:${realIds[idx]} 应用偏移 ${bestOffset}s (获 ${maxCount} 票)`);
-
-        // 将偏移量应用到该源所有弹幕（支持三种时间戳格式的原地修改）
-        parsedCache.forEach(({ danmu, time }) => {
-            const targetTime = Math.max(0, time - bestOffset);
-            if (typeof danmu.p === 'string') {
-                danmu.p = danmu.p.replace(/^[^,]+(?=,)/, targetTime.toFixed(2));
-            }
-            if (danmu.t != null) {
-                danmu.t = targetTime;
-            }
-            if (typeof danmu.progress === 'number') {
-                danmu.progress = Math.round(targetTime * 1000);
-            }
-        });
-    });
-
+  const dandanIndex = sourceNames.indexOf('dandan');
+  if (dandanIndex === -1 || !results[dandanIndex]?.length) {
+    log("info", "[merge][aligntimeline] 无 dandan 源或无数据，跳过时间轴对齐");
     return results;
+  }
+
+  const { estimates } = alignSourcesLite(results, dandanIndex, {
+    minMatchRatio,
+    offsetThresholdMs: offsetThreshold * 1000,
+  });
+  for (const estimate of estimates) {
+    const index = estimate.batchIndex;
+    if (index === dandanIndex || !estimate.applied) continue;
+    const offsetSeconds = -estimate.estimatedOffsetMs / 1000;
+    results[index] = applyOffset(results[index], offsetSeconds);
+    log("info", `[merge][aligntimeline] ${sourceNames[index]}:${realIds[index]} 应用偏移 ${Math.round(offsetSeconds)}s`);
+  }
+  return results;
 }
